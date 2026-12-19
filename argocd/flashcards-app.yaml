@@ -1,0 +1,25 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: flashcards
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/ramjidabhi/10-flashcards-quiz.git
+    targetRevision: main
+    path: flashcards
+    helm:
+      releaseName: flashcards
+      valueFiles:
+        - values.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: flashcards
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
