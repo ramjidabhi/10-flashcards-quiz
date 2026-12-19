@@ -25,7 +25,7 @@ services:
       - no-new-privileges:true
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,exec,nosuid,size=64m
     deploy:
       resources:
         limits:

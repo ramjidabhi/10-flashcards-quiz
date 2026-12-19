@@ -48,7 +48,9 @@ jobs:
 
       - name: Smoke test container (/health, /ready, /metrics)
         run: |
-          docker run -d --name flashcards-smoke -p 8010:8010 --read-only --tmpfs /tmp -e DB_PATH=/tmp/flashcards.db flashcards-ci:test
+          docker run -d --name flashcards-smoke -p 8010:8010 \
+            --read-only --tmpfs /tmp:rw,exec,nosuid,size=64m \
+            -e DB_PATH=/tmp/flashcards.db flashcards-ci:test
           for i in $(seq 1 20); do
             if curl -fsS http://127.0.0.1:8010/health >/dev/null && curl -fsS http://127.0.0.1:8010/ready >/dev/null; then
               echo "Container passed /health and /ready!"
@@ -65,10 +67,12 @@ jobs:
 
       - name: Clean up smoke container on failure
         if: failure()
-        run: docker rm -f flashcards-smoke || true
+        run: |
+          docker logs flashcards-smoke || true
+          docker rm -f flashcards-smoke || true
 
       - name: Scan image with Trivy (fail on fixable CRITICAL)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@master
         with:
           image-ref: flashcards-ci:test
           format: table
