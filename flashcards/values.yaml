@@ -7,7 +7,7 @@ strategy:
 image:
   repository: ghcr.io/ramjidabhi/10-flashcards-quiz
   pullPolicy: IfNotPresent
-  tag: "sha-9ea8d20"
+  tag: "sha-5e78b3f"
 
 imagePullSecrets: []
 nameOverride: ""
