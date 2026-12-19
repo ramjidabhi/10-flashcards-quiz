@@ -27,8 +27,36 @@ public class App {
         HTTP_REQUESTS.put("GET|/|500", new AtomicLong(0));
     }
 
+    private static int getPort() {
+        String raw = System.getenv().getOrDefault("PORT", "8010").trim();
+        try {
+            return Integer.parseInt(raw);
+        } catch (NumberFormatException e) {
+            return 8010;
+        }
+    }
+
+    private static Integer parseId(String raw) {
+        try {
+            return Integer.parseInt(raw);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
     private static Connection getConnection() throws SQLException {
-        return DriverManager.getConnection("jdbc:sqlite:" + DB_PATH);
+        Connection conn = DriverManager.getConnection("jdbc:sqlite:" + DB_PATH);
+        try (Statement stmt = conn.createStatement()) {
+            stmt.execute("PRAGMA busy_timeout=5000;");
+            return conn;
+        } catch (SQLException e) {
+            try {
+                conn.close();
+            } catch (SQLException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
+        }
     }
 
     private static void initDb() {
@@ -38,6 +66,7 @@ public class App {
                 file.getParentFile().mkdirs();
             }
             try (Connection conn = getConnection(); Statement stmt = conn.createStatement()) {
+                stmt.execute("PRAGMA journal_mode=WAL;");
                 stmt.execute("""
                     CREATE TABLE IF NOT EXISTS cards (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -49,7 +78,17 @@ public class App {
                 """);
             }
         } catch (SQLException e) {
-            e.printStackTrace();
+            throw new RuntimeException("Failed to initialize SQLite database at " + DB_PATH, e);
+        }
+    }
+
+    private static boolean isDbReady() {
+        try (Connection conn = getConnection();
+             Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT 1")) {
+            return rs.next();
+        } catch (SQLException e) {
+            return false;
         }
     }
 
@@ -59,6 +98,12 @@ public class App {
         }
         if ("/metrics".equals(path)) {
             return "/metrics";
+        }
+        if ("/health".equals(path)) {
+            return "/health";
+        }
+        if ("/ready".equals(path)) {
+            return "/ready";
         }
         if ("/api/cards".equals(path)) {
             return "/api/cards";
@@ -73,7 +118,7 @@ public class App {
     }
 
     private static void recordRequest(String method, String route, int statusCode, double durationSeconds) {
-        if ("/metrics".equals(route)) {
+        if ("/metrics".equals(route) || "/health".equals(route) || "/ready".equals(route)) {
             return;
         }
         String key = method + "|" + route + "|" + statusCode;
@@ -174,6 +219,7 @@ public class App {
 
     public static void main(String[] args) {
         initDb();
+        int port = getPort();
 
         Javalin app = Javalin.create(config -> {
             config.staticFiles.add("/static", Location.CLASSPATH);
@@ -181,7 +227,17 @@ public class App {
                 double seconds = (ms != null ? ms : 0f) / 1000.0;
                 recordRequest(ctx.method().name(), normalizeRoute(ctx.path()), ctx.status().getCode(), seconds);
             });
-        }).start(8010);
+        });
+
+        app.get("/health", ctx -> ctx.json(Map.of("status", "ok")));
+
+        app.get("/ready", ctx -> {
+            if (isDbReady()) {
+                ctx.json(Map.of("status", "ready", "db", "ok"));
+            } else {
+                ctx.status(503).json(Map.of("status", "unavailable", "db", "error"));
+            }
+        });
 
         app.get("/metrics", ctx -> {
             ctx.contentType("text/plain; version=0.0.4; charset=utf-8").result(buildMetricsText());
@@ -206,10 +262,11 @@ public class App {
         });
 
         app.post("/api/cards", ctx -> {
-            Map<String, String> body = ctx.bodyAsClass(Map.class);
-            String question = body.getOrDefault("question", "").trim();
-            String answer = body.getOrDefault("answer", "").trim();
-            String category = body.getOrDefault("category", "General").trim();
+            Map<?, ?> body = ctx.bodyAsClass(Map.class);
+            String question = body == null ? "" : Objects.toString(body.get("question"), "").trim();
+            String answer = body == null ? "" : Objects.toString(body.get("answer"), "").trim();
+            String category = body == null ? "" : Objects.toString(body.get("category"), "").trim();
+            String safeCategory = category.isEmpty() ? "General" : category;
 
             if (question.isEmpty() || answer.isEmpty()) {
                 ctx.status(400).result("Question and answer are required");
@@ -222,25 +279,30 @@ public class App {
                      Statement.RETURN_GENERATED_KEYS)) {
                 ps.setString(1, question);
                 ps.setString(2, answer);
-                ps.setString(3, category.isEmpty() ? "General" : category);
+                ps.setString(3, safeCategory);
                 ps.executeUpdate();
-                ResultSet generatedKeys = ps.getGeneratedKeys();
                 int id = 0;
-                if (generatedKeys.next()) {
-                    id = generatedKeys.getInt(1);
+                try (ResultSet generatedKeys = ps.getGeneratedKeys()) {
+                    if (generatedKeys.next()) {
+                        id = generatedKeys.getInt(1);
+                    }
                 }
                 Map<String, Object> created = new HashMap<>();
                 created.put("id", id);
                 created.put("question", question);
                 created.put("answer", answer);
-                created.put("category", category);
+                created.put("category", safeCategory);
                 created.put("mastered", false);
                 ctx.status(201).json(created);
             }
         });
 
         app.patch("/api/cards/{id}/toggle", ctx -> {
-            int id = Integer.parseInt(ctx.pathParam("id"));
+            Integer id = parseId(ctx.pathParam("id"));
+            if (id == null) {
+                ctx.status(400).json(Map.of("error", "Invalid card id"));
+                return;
+            }
             try (Connection conn = getConnection();
                  PreparedStatement ps = conn.prepareStatement(
                      "UPDATE cards SET mastered = NOT mastered WHERE id = ?")) {
@@ -251,7 +313,11 @@ public class App {
         });
 
         app.delete("/api/cards/{id}", ctx -> {
-            int id = Integer.parseInt(ctx.pathParam("id"));
+            Integer id = parseId(ctx.pathParam("id"));
+            if (id == null) {
+                ctx.status(400).json(Map.of("error", "Invalid card id"));
+                return;
+            }
             try (Connection conn = getConnection();
                  PreparedStatement ps = conn.prepareStatement("DELETE FROM cards WHERE id = ?")) {
                 ps.setInt(1, id);
@@ -259,5 +325,7 @@ public class App {
                 ctx.json(Map.of("message", "Deleted"));
             }
         });
+
+        app.start(port);
     }
 }
