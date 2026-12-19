@@ -2,9 +2,10 @@
 FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /build
 COPY pom.xml .
-RUN mvn dependency:go-offline -B
 COPY src ./src
-RUN mvn clean package -B && \
+RUN --mount=type=secret,id=maven_settings,target=/root/.m2/settings.xml,required=false \
+    --mount=type=cache,target=/root/.m2/repository \
+    mvn clean package -B -Daether.connector.http.retryHandler.count=5 -Daether.connector.requestTimeout=60000 && \
     find target/ -maxdepth 1 -name "flashcards-quiz-*.jar" ! -name "original-*.jar" ! -name "*-sources.jar" ! -name "*-javadoc.jar" -exec cp {} /build/app.jar \; && \
     test -f /build/app.jar
 
