@@ -1,28 +1,100 @@
-name: CI/CD - Build, Scan, Smoke Test & Publish
+name: CI/CD - Validate, Scan, Build, Smoke Test & Publish
 
 on:
-  push:
-    branches: ["main"]
   pull_request:
     branches: ["main"]
+    paths-ignore:
+      - "argocd/**"
+      - "flashcards/values.yaml"
+      - "README.md"
+  push:
+    branches: ["main"]
+    paths-ignore:
+      - "argocd/**"
+      - "flashcards/values.yaml"
+      - "README.md"
+  schedule:
+    # Weekly Monday 03:00 UTC rescan to catch newly disclosed CVEs (does not push)
+    - cron: "0 3 * * 1"
+  workflow_dispatch: {}
 
+# Least-privilege default; only build-smoke-scan-push elevates packages: write
 permissions:
   contents: read
-  packages: write
+
+# Cancel obsolete runs on PRs, but never cancel concurrent main branch runs
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE_REPO: ghcr.io/${{ github.repository }}
+  KUBECONFORM_VERSION: v0.8.0
+  PROMETHEUS_IMAGE: prom/prometheus:v3.17.0
 
 jobs:
-  build-test-helm:
+  # ---------------------------------------------------------------------------
+  # 1. Validate Helm chart, K8s schemas, Prometheus rules & Grafana JSON
+  # ---------------------------------------------------------------------------
+  validate-k8s-and-monitoring:
+    name: Validate Helm & Monitoring Configs
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Set up Java 21
-        uses: actions/setup-java@v4
+      - name: Set up Helm
+        uses: azure/setup-helm@v5.1.0
+
+      - name: Lint and render Helm chart
+        run: |
+          helm lint ./flashcards
+          helm template flashcards ./flashcards --values ./flashcards/values.yaml > /tmp/flashcards-rendered.yaml
+
+      - name: Install kubeconform (checksum verified) & validate K8s manifests
+        run: |
+          curl -fsSLO "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          curl -fsSLO "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/CHECKSUMS"
+          grep "kubeconform-linux-amd64.tar.gz$" CHECKSUMS | sha256sum -c -
+          tar -xzf kubeconform-linux-amd64.tar.gz kubeconform
+          ./kubeconform -strict -ignore-missing-schemas -summary /tmp/flashcards-rendered.yaml
+          rm -f kubeconform kubeconform-linux-amd64.tar.gz CHECKSUMS
+
+      - name: Validate Prometheus rules & Grafana dashboard JSON (if present)
+        run: |
+          if [ -f .monitoring/prometheus/rules.yml ]; then
+            docker run --rm --entrypoint promtool \
+              -v "${GITHUB_WORKSPACE}/.monitoring/prometheus:/rules:ro" \
+              "${PROMETHEUS_IMAGE}" check rules /rules/rules.yml
+          fi
+          if [ -f .monitoring/grafana/10-flashcards-quiz.dashboard.json ]; then
+            jq empty .monitoring/grafana/10-flashcards-quiz.dashboard.json
+            echo "Grafana dashboard JSON is valid."
+          fi
+
+  # ---------------------------------------------------------------------------
+  # 2. Maven build, tests & optional SonarQube Quality Gate
+  # ---------------------------------------------------------------------------
+  build-test-sonar:
+    name: Maven Build, Test & SonarQube
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history enables SonarQube blame/new-code detection
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Java 21 (Temurin) with Maven cache
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
           cache: maven
+          problem-matcher: true
 
       - name: Configure Maven Central mirror (avoid HTTP 429)
         run: |
@@ -30,6 +102,114 @@ jobs:
           MIRROR_URL="https://maven-central.storage-download.googleapis.com/maven2"
           if curl -fsS -I --max-time 10 "${MIRROR_URL}/org/apache/maven/plugins/maven-resources-plugin/3.4.0/maven-resources-plugin-3.4.0.pom" >/dev/null 2>&1; then
             echo "Using GCS Maven Central mirror"
+            cat > ~/.m2/settings.xml <<'EOF'
+          <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                    xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>GCS Maven Central mirror</name>
+                <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+          else
+            echo "Mirror unreachable; falling back to Maven Central with retries"
+            cat > ~/.m2/settings.xml <<'EOF'
+          <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                    xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
+          </settings>
+          EOF
+          fi
+
+      - name: Build & test with Maven (with retry)
+        run: |
+          for attempt in 1 2 3; do
+            if mvn package -B -Daether.connector.http.retryHandler.count=5 -Daether.connector.requestTimeout=60000; then
+              exit 0
+            fi
+            echo "Maven attempt ${attempt} failed; retrying in $((attempt * 15))s..."
+            sleep $((attempt * 15))
+          done
+          exit 1
+
+      # Runs automatically once SONAR_TOKEN and SONAR_HOST_URL are configured in repo Secrets
+      # Note: SonarQube Community Build analyzes main only (PR branch analysis needs Developer Edition+)
+      - name: Run SonarQube analysis (if configured)
+        id: sonar
+        if: github.event_name != 'pull_request'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY || 'ramjidabhi_10-flashcards-quiz' }}
+        run: |
+          if [ -n "${SONAR_TOKEN}" ] && [ -n "${SONAR_HOST_URL}" ]; then
+            mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+              -Dsonar.projectKey="${SONAR_PROJECT_KEY}" \
+              -Dsonar.host.url="${SONAR_HOST_URL}" \
+              -Dsonar.scm.provider=git
+            echo "ran=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "SonarQube secrets not set; skipping analysis."
+            echo "ran=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Check SonarQube Quality Gate
+        if: steps.sonar.outputs.ran == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        uses: sonarsource/sonarqube-quality-gate-action@v1.2.1
+        with:
+          scanMetadataReportFile: target/sonar/report-task.txt
+
+  # ---------------------------------------------------------------------------
+  # 3. Pre-build Trivy repo scan (dependencies, secrets & IaC misconfigs)
+  # ---------------------------------------------------------------------------
+  trivy-repo-scan:
+    name: Trivy FS, Secret & Config Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scan source, secrets & manifests with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL
+
+  # ---------------------------------------------------------------------------
+  # 4. Build ONCE -> Smoke Test -> Trivy Image Scan -> SBOM -> Push to GHCR
+  # ---------------------------------------------------------------------------
+  build-smoke-scan-push:
+    name: Build, Smoke Test, Scan & Publish Image
+    needs: [validate-k8s-and-monitoring, build-test-sonar, trivy-repo-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Maven mirror settings for Docker BuildKit secret
+        run: |
+          MIRROR_URL="https://maven-central.storage-download.googleapis.com/maven2"
+          if curl -fsS -I --max-time 10 "${MIRROR_URL}/org/apache/maven/plugins/maven-resources-plugin/3.4.0/maven-resources-plugin-3.4.0.pom" >/dev/null 2>&1; then
             cat > "${{ runner.temp }}/maven-settings.xml" <<'EOF'
           <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
                     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -45,7 +225,6 @@ jobs:
           </settings>
           EOF
           else
-            echo "Mirror check failed; falling back to Maven Central with retries"
             cat > "${{ runner.temp }}/maven-settings.xml" <<'EOF'
           <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
                     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -53,94 +232,100 @@ jobs:
           </settings>
           EOF
           fi
-          cp "${{ runner.temp }}/maven-settings.xml" ~/.m2/settings.xml
 
-      - name: Build & test with Maven
-        run: |
-          for attempt in 1 2 3; do
-            if mvn package -B -Daether.connector.http.retryHandler.count=5 -Daether.connector.requestTimeout=60000; then
-              exit 0
-            fi
-            echo "Maven attempt ${attempt} failed; retrying in $((attempt * 15))s..."
-            sleep $((attempt * 15))
-          done
-          exit 1
-
-      - name: Set up Helm
-        uses: azure/setup-helm@v4
-
-      - name: Lint and render Helm chart
-        run: |
-          helm lint ./flashcards
-          helm template flashcards ./flashcards --values ./flashcards/values.yaml > /dev/null
-
-      - name: Extract image metadata
+      - name: Extract image tags & OCI labels
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ env.IMAGE_REPO }}
           tags: |
             type=sha,prefix=sha-
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build local image for smoke test & scan
-        uses: docker/build-push-action@v6
+      - name: Build single Docker image for smoke test & scan
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
           push: false
           tags: flashcards-ci:test
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           secret-files: |
             maven_settings=${{ runner.temp }}/maven-settings.xml
 
-      - name: Smoke test container (/health, /ready, /metrics)
+      - name: Smoke test hardened container (/health, /ready, /metrics)
         run: |
           docker run -d --name flashcards-smoke -p 8010:8010 \
             --read-only --tmpfs /tmp:rw,exec,nosuid,size=64m \
             -e DB_PATH=/tmp/flashcards.db flashcards-ci:test
-          for i in $(seq 1 20); do
+
+          READY=false
+          for i in $(seq 1 25); do
             if curl -fsS http://127.0.0.1:8010/health >/dev/null && curl -fsS http://127.0.0.1:8010/ready >/dev/null; then
-              echo "Container passed /health and /ready!"
+              READY=true
               break
             fi
             sleep 1
           done
-          curl -fsS http://127.0.0.1:8010/health
-          echo ""
-          curl -fsS http://127.0.0.1:8010/ready
-          echo ""
+
+          if [ "${READY}" != "true" ]; then
+            echo "ERROR: Container failed /health or /ready within 25s."
+            docker logs flashcards-smoke || true
+            exit 1
+          fi
+
+          curl -fsS http://127.0.0.1:8010/health && echo ""
+          curl -fsS http://127.0.0.1:8010/ready && echo ""
           curl -fsS http://127.0.0.1:8010/metrics | grep -q "flashcards_total"
-          docker rm -f flashcards-smoke
+          echo "Smoke test passed!"
 
-      - name: Clean up smoke container on failure
-        if: failure()
-        run: |
-          docker logs flashcards-smoke || true
-          docker rm -f flashcards-smoke || true
+      - name: Clean up smoke container
+        if: always()
+        run: docker rm -f flashcards-smoke >/dev/null 2>&1 || true
 
-      - name: Scan image with Trivy (fail on fixable CRITICAL)
-        uses: aquasecurity/trivy-action@master
+      - name: Scan built image with Trivy (fail on fixable CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          scan-type: image
           image-ref: flashcards-ci:test
           format: table
           exit-code: "1"
           ignore-unfixed: true
+          vuln-type: os,library
           severity: CRITICAL
 
+      - name: Generate CycloneDX SBOM for image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: flashcards-ci:test
+          format: cyclonedx
+          output: sbom-cyclonedx.json
+          skip-setup-trivy: true
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: flashcards-sbom-cyclonedx
+          path: sbom-cyclonedx.json
+          retention-days: 14
+          if-no-files-found: error
+
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push tested & scanned image to GHCR
-        if: github.event_name != 'pull_request'
+      - name: Push tested & scanned image to GHCR (no rebuild)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
