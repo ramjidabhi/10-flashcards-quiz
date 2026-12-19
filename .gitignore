@@ -1,0 +1,30 @@
+﻿# Secrets & local env files
+.env
+.env.*
+*.env
+!.env.example
+!*.env.example
+
+# Maven / Java build artifacts
+target/
+*.class
+*.jar
+*.war
+
+# Local databases & runtime data
+*.db
+*.sqlite
+*.sqlite3
+data/
+
+# Separate multi-project monitoring toolkit (kept locally outside this repo)
+prom-grafana/
+
+# Python / IDE / OS
+__pycache__/
+*.py[cod]
+.vscode/
+.idea/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,18 @@
+[
+  {
+    "targets": [
+      "host.docker.internal:8010"
+    ],
+    "labels": {
+      "project_id": "10-flashcards-quiz",
+      "project_name": "10-flashcards-quiz",
+      "app": "10-flashcards-quiz",
+      "environment": "development",
+      "runtime": "java,python",
+      "database": "sqlite",
+      "managed_by": "universal-monitoring-builder",
+      "component": "application",
+      "__metrics_path__": "/metrics"
+    }
+  }
+]

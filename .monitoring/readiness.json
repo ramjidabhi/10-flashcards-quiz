@@ -1,0 +1,41 @@
+{
+  "project_id": "10-flashcards-quiz",
+  "overall_status": "PENDING",
+  "detected_contract": "none",
+  "metrics_endpoint": {
+    "reachable": false,
+    "valid": false,
+    "url": "http://127.0.0.1:8010/metrics",
+    "status_code": 404,
+    "error": "HTTP 404"
+  },
+  "prometheus_targets": {
+    "reachable": true,
+    "total": 0,
+    "up": 0
+  },
+  "grafana": {
+    "healthy": true,
+    "version": "12.2.0",
+    "dashboard_status": "provisioned (auth required for API check)",
+    "error": null
+  },
+  "panels": {
+    "application_status": {
+      "state": "Target unreachable",
+      "reason": "HTTP 404"
+    },
+    "http_requests": {
+      "state": "Target unreachable",
+      "reason": "Metrics endpoint unreachable/invalid."
+    },
+    "p95_latency": {
+      "state": "Target unreachable",
+      "reason": "Metrics endpoint unreachable/invalid."
+    },
+    "process_resources": {
+      "state": "Target unreachable",
+      "reason": "Metrics endpoint unreachable/invalid."
+    }
+  }
+}

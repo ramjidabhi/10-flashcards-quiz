@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Flashcards Study Desk</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .perspective { perspective: 1000px; }
+    .transform-style-3d { transform-style: preserve-3d; }
+    .backface-hidden { backface-visibility: hidden; }
+    .rotate-y-180 { transform: rotateY(180deg); }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen py-10 px-4 font-sans">
+  <div class="max-w-xl mx-auto space-y-6">
+    <!-- Header -->
+    <div class="flex items-center justify-between bg-slate-900 border border-slate-800 p-6 rounded-2xl shadow-xl">
+      <div>
+        <h1 class="text-2xl font-bold tracking-tight text-white flex items-center gap-2">
+          <span>🧠</span> Flashcards Study Desk
+        </h1>
+        <p class="text-xs text-slate-400 mt-1">Java 21 (Javalin) + SQLite JDBC</p>
+      </div>
+      <span class="px-3 py-1 bg-teal-500/10 text-teal-400 border border-teal-500/20 rounded-full text-xs font-semibold">
+        Port 8010
+      </span>
+    </div>
+
+    <!-- Interactive Study Card (Flip) -->
+    <div id="quizContainer" class="hidden perspective">
+      <div id="cardFlipper" onclick="flipCard()" class="transform-style-3d transition-transform duration-500 cursor-pointer relative min-h-[200px] w-full rounded-2xl bg-gradient-to-br from-slate-900 to-slate-800 border border-slate-700 p-8 flex flex-col justify-between shadow-2xl">
+        <!-- Front -->
+        <div id="cardFront" class="backface-hidden flex flex-col justify-between h-full">
+          <div class="flex items-center justify-between text-xs text-teal-400 font-semibold uppercase tracking-wider">
+            <span>Question</span>
+            <span id="quizCategory">General</span>
+          </div>
+          <p id="quizQuestion" class="text-xl font-bold text-center text-white my-6">Question goes here</p>
+          <p class="text-center text-xs text-slate-400">Click card to reveal answer</p>
+        </div>
+        <!-- Back -->
+        <div id="cardBack" class="backface-hidden rotate-y-180 absolute inset-0 p-8 flex flex-col justify-between bg-teal-950/90 border border-teal-600/40 rounded-2xl">
+          <div class="flex items-center justify-between text-xs text-teal-300 font-semibold uppercase tracking-wider">
+            <span>Answer</span>
+            <span id="quizIndex">1 of 5</span>
+          </div>
+          <p id="quizAnswer" class="text-lg font-bold text-center text-white my-6">Answer goes here</p>
+          <div class="flex items-center justify-between gap-4">
+            <button onclick="event.stopPropagation(); nextCard()" class="w-full bg-teal-600 hover:bg-teal-500 text-white font-semibold text-xs py-2 rounded-xl transition">
+              Next Card →
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Create Card Form -->
+    <div class="bg-slate-900 border border-slate-800 p-6 rounded-2xl shadow-xl space-y-3">
+      <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-300">Add New Card</h2>
+      <form id="cardForm" class="space-y-3">
+        <input type="text" id="qInput" placeholder="Question (e.g. What is Docker?)" required
+          class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:ring-2 focus:ring-teal-500" />
+        <textarea id="aInput" rows="2" placeholder="Answer..." required
+          class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-teal-500"></textarea>
+        <div class="flex gap-3">
+          <input type="text" id="catInput" placeholder="Category (DevOps, CS...)"
+            class="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-4 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-teal-500" />
+          <button type="submit"
+            class="bg-teal-600 hover:bg-teal-500 text-white font-medium text-sm px-6 py-2 rounded-xl transition shadow-lg shadow-teal-600/20 shrink-0">
+            Add Card
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Deck Cards List -->
+    <div class="bg-slate-900 border border-slate-800 p-6 rounded-2xl shadow-xl space-y-4">
+      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+        <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-300">Flashcard Deck</h2>
+        <span id="deckCount" class="text-xs text-slate-500">0 cards</span>
+      </div>
+      <ul id="deckList" class="space-y-3">
+        <!-- Rendered via JS -->
+      </ul>
+    </div>
+  </div>
+
+  <script>
+    let cards = [];
+    let currentIndex = 0;
+    let isFlipped = false;
+
+    async function loadCards() {
+      try {
+        const res = await fetch('/api/cards');
+        cards = await res.json();
+        document.getElementById('deckCount').innerText = `${cards.length} cards`;
+        renderDeck();
+        setupQuiz();
+      } catch (err) {
+        console.error('Error loading cards:', err);
+      }
+    }
+
+    function setupQuiz() {
+      const container = document.getElementById('quizContainer');
+      if (cards.length === 0) {
+        container.classList.add('hidden');
+        return;
+      }
+      container.classList.remove('hidden');
+      updateQuizCard();
+    }
+
+    function updateQuizCard() {
+      if (cards.length === 0) return;
+      if (currentIndex >= cards.length) currentIndex = 0;
+      const c = cards[currentIndex];
+      document.getElementById('quizCategory').innerText = c.category;
+      document.getElementById('quizQuestion').innerText = c.question;
+      document.getElementById('quizAnswer').innerText = c.answer;
+      document.getElementById('quizIndex').innerText = `${currentIndex + 1} of ${cards.length}`;
+      isFlipped = false;
+      document.getElementById('cardFlipper').classList.remove('rotate-y-180');
+    }
+
+    function flipCard() {
+      isFlipped = !isFlipped;
+      document.getElementById('cardFlipper').classList.toggle('rotate-y-180', isFlipped);
+    }
+
+    function nextCard() {
+      currentIndex = (currentIndex + 1) % cards.length;
+      updateQuizCard();
+    }
+
+    function renderDeck() {
+      const list = document.getElementById('deckList');
+      list.innerHTML = '';
+      if (cards.length === 0) {
+        list.innerHTML = `<li class="py-8 text-center text-slate-500 text-sm">No flashcards in deck. Create your first card above!</li>`;
+        return;
+      }
+
+      cards.forEach((c, idx) => {
+        const li = document.createElement('li');
+        li.className = 'flex items-center justify-between p-3.5 bg-slate-950 border border-slate-800/80 rounded-xl';
+        li.innerHTML = `
+          <div class="min-w-0 pr-4">
+            <span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-teal-500/10 text-teal-400 border border-teal-500/20">${escapeHtml(c.category)}</span>
+            <p class="text-sm font-semibold text-slate-200 mt-1 truncate">${escapeHtml(c.question)}</p>
+            <p class="text-xs text-slate-400 truncate">${escapeHtml(c.answer)}</p>
+          </div>
+          <button onclick="deleteCard(${c.id})" class="text-slate-500 hover:text-rose-400 text-xs shrink-0">Delete</button>
+        `;
+        list.appendChild(li);
+      });
+    }
+
+    async function deleteCard(id) {
+      await fetch(`/api/cards/${id}`, { method: 'DELETE' });
+      loadCards();
+    }
+
+    document.getElementById('cardForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const question = document.getElementById('qInput').value.trim();
+      const answer = document.getElementById('aInput').value.trim();
+      const category = document.getElementById('catInput').value.trim();
+
+      if (!question || !answer) return;
+
+      await fetch('/api/cards', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question, answer, category })
+      });
+
+      document.getElementById('qInput').value = '';
+      document.getElementById('aInput').value = '';
+      document.getElementById('catInput').value = '';
+      loadCards();
+    });
+
+    function escapeHtml(text) {
+      const div = document.createElement('div');
+      div.innerText = text;
+      return div.innerHTML;
+    }
+
+    loadCards();
+  </script>
+</body>
+</html>
